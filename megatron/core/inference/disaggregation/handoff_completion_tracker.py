@@ -2,17 +2,12 @@
 
 """CPU control-plane aggregation for model-parallel handoff completion."""
 
-import socket
 import struct
-from typing import Any, Optional
+from typing import Any
 
 import torch.distributed as dist
 
-from megatron.core.inference.data_parallel_inference_coordinator.auth import (
-    SocketAuth,
-    secure_client,
-    secure_server,
-)
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 
 try:
     import zmq
@@ -30,13 +25,7 @@ class HandoffCompletionTracker:
 
     _REPORT_FORMAT = "!qi??"
 
-    def __init__(
-        self,
-        zmq_context,
-        process_group: dist.ProcessGroup,
-        hostname: str | None = None,
-        auth: Optional[SocketAuth] = None,
-    ):
+    def __init__(self, zmq_context, process_group: dist.ProcessGroup, hostname: str | None = None):
         if not HAVE_ZMQ:
             raise ImportError("pyzmq is required for disaggregated KV handoff")
 
@@ -53,18 +42,17 @@ class HandoffCompletionTracker:
 
         coordinator_rank = dist.get_process_group_ranks(process_group)[0]
         if self.is_coordinator:
-            # Anyone able to push here could forge "source is safe to free" reports, so with
-            # ``auth`` peers must present its secret.
             self._socket = zmq_context.socket(zmq.PULL)
-            secure_server(self._socket, auth)
-            self._socket.bind_to_random_port(f"tcp://{hostname or socket.gethostname()}")
-            address = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+            bind_host = resolve_bind_host(hostname)
+            self._socket.bind_to_random_port(f"tcp://{bind_host}")
+            address = advertised_endpoint(
+                self._socket.getsockopt_string(zmq.LAST_ENDPOINT), bind_host
+            )
             dist.broadcast_object_list([address], src=coordinator_rank, group=process_group)
         else:
             address_holder = [None]
             dist.broadcast_object_list(address_holder, src=coordinator_rank, group=process_group)
             self._socket = zmq_context.socket(zmq.PUSH)
-            secure_client(self._socket, auth)
             self._socket.connect(address_holder[0])
         self.sockets.append(self._socket)
 

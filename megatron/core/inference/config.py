@@ -872,23 +872,24 @@ class InferenceConfig:
     consisting of the string label and the target dtype.
     """
 
+    engine_socket_host: str = "127.0.0.1"
+    """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
+    the sockets the engine ranks open among themselves (collectives, request fan-out and
+    KV-handoff completion). It does not affect the HTTP frontend, which has its own address
+    (`ServeConfig.host`).
+
+    The default is loopback, so nothing is reachable from another machine. Multi-node inference
+    or RL has to opt in with a wider address, typically ``0.0.0.0`` (every interface). Peers are
+    then given this machine's hostname to connect to.
+
+    WARNING: only use ``0.0.0.0`` on an isolated or secure network. The sockets have no
+    authentication or encryption, so anyone who can reach them can control the engines.
+    """
+
     use_synchronous_zmq_collectives: bool = False
     """Whether to use synchronous ZMQ collectives for inference. If True, the
     all_reduce_max operation will be performed synchronously, which can help reduce
     performance variability for MoEs.
-    """
-
-    authenticate_coordinator: bool = False
-    """Whether the inference coordinator that this engine launches requires its peers to
-    authenticate. If True, the coordinator generates a random secret at launch and refuses
-    every peer that does not present it. The secret is returned as part of the coordinator
-    address (see `data_parallel_inference_coordinator.auth`), so every component that connects
-    must be given that full address and treat it as a credential. Authentication does not
-    encrypt traffic. Off by default, which leaves the coordinator open to anyone who can reach
-    its port: only leave it off on a trusted network.
-
-    The sockets that the engine ranks open among themselves (collectives, request fan-out and
-    KV-handoff completion) are authenticated too, with the same secret.
     """
 
     ep_consensus_interval: int = 20

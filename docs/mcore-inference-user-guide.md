@@ -504,7 +504,7 @@ used fields:
 | `image_preprocessing_config` | Image preprocessing for vision-language models |
 | `use_flashinfer_fused_rope` | Use FlashInfer's fused RoPE kernel |
 | `ep_consensus_interval`, `use_synchronous_zmq_collectives` | MoE and expert-parallel coordination tuning |
-| `authenticate_coordinator` | Off by default. When `True`, the coordinator the engine launches refuses every peer that does not present a secret generated at launch. The secret travels in the address returned by `start_listening_to_data_parallel_coordinator` (`<endpoint>#auth=<secret>`), so treat that address as a credential and do not log it. Authentication does not encrypt traffic. Leave it off only on a trusted network, because otherwise anyone who can reach the coordinator port can control the engines (CLI: `--inference-authenticate-coordinator`) |
+| `engine_socket_host` | Address that the coordinator and the engine ranks' own ZMQ sockets bind to. Defaults to `127.0.0.1` (loopback), so nothing is reachable from another machine. Multi-node inference or RL must opt in, typically with `0.0.0.0`; peers are then given each machine's hostname to connect to. The sockets have no authentication or encryption, so only use `0.0.0.0` on an isolated or secure network (CLI: `--host`). The HTTP frontend binds separately, see [OpenAI-Compatible HTTP Server](#openai-compatible-http-server) |
 | `track_paused_request_events`, `track_generated_token_events`, `metrics_writer`, `logging_step_interval` | Observability |
 
 ```python
@@ -694,6 +694,13 @@ coordinator mode* and raises `ValueError` otherwise. The routes are:
 Each route is also served without the `/v1` prefix. Chat completions report
 prefix-cache hits as `usage.prompt_tokens_details.cached_tokens`.
 
+The server binds to `127.0.0.1` by default, so only the same machine can connect.
+To accept clients from other machines (for example, multi-node RL environments),
+opt in with `ServeConfig(host="0.0.0.0")`, or `--host 0.0.0.0` in the launch
+scripts (which also sets the coordinator and engine sockets). **Only use `0.0.0.0` on an
+isolated or secure network.** The server has no authentication, and the
+coordinator and engine sockets have no authentication or encryption.
+
 The runnable script is
 [`examples/inference/launch_inference_server.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/examples/inference/launch_inference_server.py),
 with the shell wrapper
@@ -712,6 +719,7 @@ async def main():
         use_coordinator=True,
     ) as llm:
         await llm.serve(
+            # 0.0.0.0 accepts clients from other machines: only on an isolated or secure network.
             ServeConfig(host="0.0.0.0", port=5000),
             blocking=True,          # blocks until shutdown
         )
@@ -719,7 +727,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`ServeConfig` fields: `host` (`"0.0.0.0"`), `port` (`5000`), `parsers` (`[]` —
+`ServeConfig` fields: `host` (`"127.0.0.1"`), `port` (`5000`), `parsers` (`[]` —
 response/reasoning/tool parsers, named by their registry keys:
 `deepseek-r1-reasoning`, `nemotron-v3-reasoning`, `qwen3-coder-tool`), `verbose`
 (`False` — per-request logging), `frontend_replicas` (`4` — HTTP frontend
@@ -753,7 +761,7 @@ To verify that the server is ready, verify that you receive the following output
 
 ```
 INFO:root:Inference co-ordinator is ready to receive requests!
-INFO:hypercorn.error:Running on http://0.0.0.0:5000 (CTRL + C to quit)
+INFO:hypercorn.error:Running on http://127.0.0.1:5000 (CTRL + C to quit)
 ```
 
 Then query it with any OpenAI-compatible client. Chat templates, tool calling,

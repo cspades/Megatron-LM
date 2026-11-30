@@ -223,14 +223,21 @@ def _patch_replica_launch(monkeypatch):
         text_generation_server as server,
     )
 
-    budgets = []
+    class Recorded(list):
+        """Per-replica byte budgets; `requests` holds the per-replica request limits."""
+
+        requests = None
+
+    budgets = Recorded()
+    budgets.requests = []
 
     class FakeProcess:
         pid = 1
 
         def __init__(self, *, target, args, daemon) -> None:
-            *_, replica_budget, self._ready_conn = args
+            *_, replica_requests, replica_budget, self._ready_conn = args
             budgets.append(replica_budget)
+            budgets.requests.append(replica_requests)
             self.sentinel = os.pipe()[0]
 
         def start(self):
@@ -268,13 +275,27 @@ def test_inflight_byte_budget_is_split_across_replicas(monkeypatch):
 
 
 @pytest.mark.parametrize("num_replicas", [1, 4, 16, 17, 32, 64])
-def test_inflight_limits_are_off_by_default(monkeypatch, num_replicas):
-    """No limit is configured unless the caller sets one, for any replica count."""
+def test_inflight_limits_default_to_a_very_high_finite_bound(monkeypatch, num_replicas):
+    """Defaults are finite but far above any realistic load, for any replica count."""
     server, budgets = _patch_replica_launch(monkeypatch)
 
     _start(server, num_replicas=num_replicas)
 
-    assert budgets == [None] * num_replicas
+    assert budgets.requests == [server._DEFAULT_MAX_INFLIGHT_REQUESTS] * num_replicas
+    # The per-rank byte default is split evenly, and each share still fits a maximum-size request.
+    assert budgets == [server._DEFAULT_MAX_INFLIGHT_BYTES // num_replicas] * num_replicas
+    assert all(share >= server._MAX_REQUEST_CONTENT_SIZE for share in budgets)
+    # Tens of thousands of concurrent RL requests, all landing on one replica, stay under it.
+    assert server._DEFAULT_MAX_INFLIGHT_REQUESTS >= 100 * 10**3
+
+
+def test_inflight_limits_can_be_turned_off_with_none(monkeypatch):
+    server, budgets = _patch_replica_launch(monkeypatch)
+
+    _start(server, num_replicas=4, max_inflight_requests=None, max_inflight_bytes=None)
+
+    assert budgets == [None] * 4
+    assert budgets.requests == [None] * 4
 
 
 def test_inflight_byte_budget_must_fit_a_max_size_request_per_replica(monkeypatch):
@@ -382,8 +403,8 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_frontend_process_has_no_inflight_limiter_by_default(monkeypatch):
-    """The limiter is opt-in: without limits the app is served unwrapped."""
+async def test_frontend_process_without_limits_is_served_unwrapped(monkeypatch):
+    """With both limits None (as for a replica started without limits) the app is not wrapped."""
     from megatron.core.inference.text_generation_server.dynamic_text_gen_server import (
         text_generation_server as server,
     )
@@ -548,3 +569,54 @@ async def test_quart_request_over_byte_limit_is_rejected(
     assert [m["status"] for m in starts] == [expected_status]
     assert handled == ([body_size] if expected_status == 200 else [])
     assert app.asgi_app.inflight_bytes == 0 and app.asgi_app.inflight == 0
+
+
+@pytest.mark.asyncio
+async def test_default_limits_do_not_reject_a_large_request_burst():
+    """Thousands of concurrent large requests pass the default limiter and release their budget."""
+    import asyncio
+
+    from megatron.core.inference.text_generation_server.dynamic_text_gen_server import (
+        text_generation_server as server,
+    )
+
+    gate = asyncio.Event()
+    handled = 0
+
+    async def app(scope, receive, send):
+        nonlocal handled
+        await receive()
+        handled += 1
+        await gate.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    limiter = server._InflightHTTPLimit(
+        app,
+        server._DEFAULT_MAX_INFLIGHT_REQUESTS,
+        server._DEFAULT_MAX_INFLIGHT_BYTES // 4,
+        server._MAX_REQUEST_CONTENT_SIZE,
+    )
+
+    async def call():
+        statuses = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"x" * 2**20, "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        await limiter({"type": "http", "method": "POST", "path": "/"}, receive, send)
+        return statuses
+
+    tasks = [asyncio.ensure_future(call()) for _ in range(20_000)]
+    while handled < 20_000:
+        await asyncio.sleep(0.01)
+    assert limiter.inflight == 20_000
+    gate.set()
+    results = await asyncio.gather(*tasks)
+
+    assert all(statuses == [200] for statuses in results)
+    assert limiter.inflight == 0 and limiter.inflight_bytes == 0

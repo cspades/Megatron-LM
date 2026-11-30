@@ -1,18 +1,12 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
-import socket
 import struct
 from collections.abc import Iterable
-from typing import Optional
 
 import torch.distributed as dist
 
-from megatron.core.inference.data_parallel_inference_coordinator.auth import (
-    SocketAuth,
-    secure_client,
-    secure_server,
-)
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 
 try:
     import zmq
@@ -35,22 +29,15 @@ class RankedPubSub:
         return self.readiness_topic_prefix + struct.pack("!I", rank)
 
     @staticmethod
-    def create_publisher(zmq_context: zmq.Context, auth: Optional[SocketAuth] = None) -> zmq.Socket:
-        """Create an XPUB socket that exposes every subscription notification.
-
-        With ``auth``, only subscribers presenting it can connect.
-        """
+    def create_publisher(zmq_context: zmq.Context) -> zmq.Socket:
+        """Create an XPUB socket that exposes every subscription notification."""
         publisher_socket = zmq_context.socket(zmq.XPUB)
-        secure_server(publisher_socket, auth)
         publisher_socket.setsockopt(zmq.XPUB_VERBOSE, 1)
         return publisher_socket
 
-    def create_subscriber(
-        self, zmq_context: zmq.Context, address: str, rank: int, auth: Optional[SocketAuth] = None
-    ) -> zmq.Socket:
+    def create_subscriber(self, zmq_context: zmq.Context, address: str, rank: int) -> zmq.Socket:
         """Create a connected SUB socket with a rank-specific readiness topic."""
         subscriber_socket = zmq_context.socket(zmq.SUB)
-        secure_client(subscriber_socket, auth)
         subscriber_socket.connect(address)
         # Subscribe to readiness before the empty collective topic so XPUB
         # receives an explicit identity command for this rank.
@@ -102,7 +89,6 @@ class AsyncZMQCommunicator:
         zmq_context: zmq.Context,
         process_group: dist.ProcessGroup,
         hostname: str | None = None,
-        auth: Optional[SocketAuth] = None,
     ):
         """
         Constructor for AsyncZMQCommunicator. Sets up ZMQ sockets
@@ -110,13 +96,8 @@ class AsyncZMQCommunicator:
         Args:
             zmq_context (zmq.Context): ZMQ context to create sockets.
             process_group (dist.ProcessGroup): Process group for communication.
-            hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
-                If None, defaults to socket.gethostname().
-            auth (SocketAuth | None): If given, the leader's sockets refuse every peer that
-                does not present its secret, and the other ranks present it. Every rank must
-                pass the same secret, made with ``engine_socket_auth`` on ``zmq_context``,
-                which must be passed to ``stop_context_authentication`` before it is
-                terminated.
+            hostname (str | None): Address to bind the ZMQ sockets to. Defaults to loopback;
+                see `megatron.core.inference.bind_address`.
         """
         # Normalize None to the default (world) group. get_rank/get_world_size
         # already treat None this way, but get_process_group_ranks below does
@@ -132,15 +113,18 @@ class AsyncZMQCommunicator:
         src_rank = dist.get_process_group_ranks(process_group)[0]
 
         if self.is_leader:
-            local_ip = hostname or socket.gethostname()
+            local_ip = resolve_bind_host(hostname)
             self.gather_sock = zmq_context.socket(zmq.PULL)
-            secure_server(self.gather_sock, auth)
             self.gather_sock.bind_to_random_port(f"tcp://{local_ip}")
-            gather_socket_addr = self.gather_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            gather_socket_addr = advertised_endpoint(
+                self.gather_sock.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+            )
 
-            self.bcast_sock = broadcast_pub_sub.create_publisher(zmq_context, auth)
+            self.bcast_sock = broadcast_pub_sub.create_publisher(zmq_context)
             self.bcast_sock.bind_to_random_port(f"tcp://{local_ip}")
-            bcast_socket_addr = self.bcast_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            bcast_socket_addr = advertised_endpoint(
+                self.bcast_sock.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+            )
 
             # Share the socket addresses with all peers
             dist.broadcast_object_list(
@@ -152,10 +136,9 @@ class AsyncZMQCommunicator:
             dist.broadcast_object_list(bcast_output, src=src_rank, group=process_group)
             gather_socket_addr, bcast_socket_addr = bcast_output
             self.gather_sock = zmq_context.socket(zmq.PUSH)
-            secure_client(self.gather_sock, auth)
             self.gather_sock.connect(gather_socket_addr)
             self.bcast_sock = broadcast_pub_sub.create_subscriber(
-                zmq_context, bcast_socket_addr, self.rank, auth
+                zmq_context, bcast_socket_addr, self.rank
             )
 
         # Wait until every ProcessGroup peer has subscribed to the leader.

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from megatron.core.inference.config import PrefixCachingCoordinatorPolicy
@@ -131,9 +131,7 @@ class InferenceEngineCapabilities:
 class InferenceEngineEndpoint:
     """Address and capabilities of an already-running inference engine."""
 
-    # Carries the coordinator's launch secret when it authenticates: kept out of repr so logging an
-    # endpoint is safe.
-    coordinator_address: str = field(repr=False)
+    coordinator_address: str
     capabilities: InferenceEngineCapabilities
 
     def __post_init__(self) -> None:
